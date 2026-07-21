@@ -148,6 +148,541 @@ export default function InvoiceGenerator({ token, user }: InvoiceGeneratorProps)
       }
     }
     
+    // LocalStorage Safe Fallback
+    try {
+      const localKey = `secura_invoices_${activeUserId}`;
+      const saved = localStorage.getItem(localKey);
+      if (saved && saved.trim() !== "") {
+        setInvoices(JSON.parse(saved));
+      } else {
+        setInvoices([]);
+      }
+    } catch (err) {
+      console.error('Failed to load invoices from localStorage:', err);
+      setInvoices([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadInvoices();
+  }, [token, user]);
+
+  // Items manipulation helpers
+  const handleAddItem = () => {
+    setItems([...items, { description: '', quantity: 1, rate: 0 }]);
+  };
+
+  const handleRemoveItem = (index: number) => {
+    if (items.length === 1) return;
+    setItems(items.filter((_, i) => i !== index));
+  };
+
+  const handleItemChange = (index: number, field: string, value: any) => {
+    const updated = [...items];
+    if (field === 'quantity') {
+      updated[index].quantity = Number(value) || 0;
+    } else if (field === 'rate') {
+      updated[index].rate = Number(value) || 0;
+    } else {
+      updated[index].description = value;
+    }
+    setItems(updated);
+  };
+
+  // Submit Invoice
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    
+    // Custom validation checks
+    if (!clientName.trim()) {
+      setFormError('Please enter the Client Name.');
+      return;
+    }
+    if (!clientEmail.trim()) {
+      setFormError('Please enter the Client Email.');
+      return;
+    }
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(clientEmail.trim())) {
+      setFormError('Please enter a valid Client Email address.');
+      return;
+    }
+    if (!dueDate) {
+      setFormError('Please select a valid Due Date.');
+      return;
+    }
+    if (!items || items.length === 0) {
+      setFormError('Please add at least one line item to the invoice.');
+      return;
+    }
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item.description || !item.description.trim()) {
+        setFormError(`Please provide a description for line item #${i + 1}.`);
+        return;
+      }
+      if (item.quantity === undefined || item.quantity <= 0) {
+        setFormError(`Please specify a quantity greater than 0 for "${item.description || `item #${i + 1}`}".`);
+        return;
+      }
+      if (item.rate === undefined || item.rate < 0) {
+        setFormError(`Please specify a rate greater than or equal to 0 for "${item.description || `item #${i + 1}`}".`);
+        return;
+      }
+    }
+
+    setFormError(null);
+
+    const processedItems = items.map((itm: any) => ({
+      id: 'item_' + Math.random().toString(36).substring(2, 7),
+      description: itm.description || 'Service',
+      quantity: Number(itm.quantity) || 1,
+      rate: Number(itm.rate) || 0,
+      amount: (Number(itm.quantity) || 1) * (Number(itm.rate) || 0)
+    }));
+
+    const subtotal = processedItems.reduce((sum: number, itm: any) => sum + itm.amount, 0);
+    const taxAmount = subtotal * ((Number(taxRate) || 0) / 100);
+    const discountAmount = subtotal * ((Number(discountRate) || 0) / 100);
+    const total = subtotal + taxAmount - discountAmount;
+
+    const invoiceNum = 'INV-' + Date.now().toString().slice(-6);
+
+    const invoiceData = {
+      userId: activeUserId,
+      invoiceNumber: invoiceNum,
+      clientName: clientName.trim(),
+      clientEmail: clientEmail.trim(),
+      clientAddress,
+      createdDate: new Date().toISOString().split('T')[0],
+      dueDate,
+      items: processedItems,
+      subtotal,
+      taxRate: Number(taxRate) || 0,
+      taxAmount,
+      discountRate: Number(discountRate) || 0,
+      discountAmount,
+      total,
+      status: 'sent' as const,
+      currency: currency || 'USD',
+      notes
+    };
+
+    const fb = getClientFirebase();
+    if (fb) {
+      try {
+        await addDoc(collection(fb.db, 'invoices'), invoiceData);
+        setShowModal(false);
+        resetForm();
+        loadInvoices();
+      } catch (e: any) {
+        console.error('Firebase save failed, falling back to localStorage:', e);
+        saveToLocalStorage(invoiceData);
+      }
+    } else {
+      saveToLocalStorage(invoiceData);
+    }
+  };
+
+  const saveToLocalStorage = (newInvoice: any) => {
+    try {
+      const localKey = `secura_invoices_${activeUserId}`;
+      const saved = localStorage.getItem(localKey);
+      let list = [];
+      if (saved && saved.trim() !== "") {
+        try {
+          list = JSON.parse(saved);
+        } catch {
+          list = [];
+        }
+      }
+      const updated = [...list, { ...newInvoice, id: 'inv_' + Math.random().toString(36).substring(2, 11) }];
+      localStorage.setItem(localKey, JSON.stringify(updated));
+      setShowModal(false);
+      resetForm();
+      loadInvoices();
+    } catch (err) {
+      console.error('localStorage save failed:', err);
+    }
+  };
+
+  // Mark status paid/sent
+  const handleUpdateStatus = async (id: string, status: 'paid' | 'sent') => {
+    const fb = getClientFirebase();
+    let updated = false;
+
+    if (fb) {
+      try {
+        if (!id.startsWith('inv_')) {
+          await updateDoc(doc(fb.db, 'invoices', id), { status });
+          updated = true;
+        }
+      } catch (e) {
+        console.error('Firestore update failed:', e);
+      }
+    }
+
+    if (!updated) {
+      try {
+        const localKey = `secura_invoices_${activeUserId}`;
+        const saved = localStorage.getItem(localKey);
+        if (saved && saved.trim() !== "") {
+          const list: Invoice[] = JSON.parse(saved);
+          const idx = list.findIndex(inv => inv.id === id);
+          if (idx !== -1) {
+            list[idx].status = status;
+            localStorage.setItem(localKey, JSON.stringify(list));
+          }
+        }
+      } catch (err) {
+        console.error('Failed to update localStorage status:', err);
+      }
+    }
+
+    loadInvoices();
+    if (previewInvoice && previewInvoice.id === id) {
+      setPreviewInvoice({ ...previewInvoice, status });
+    }
+  };
+
+  // Delete invoice
+  const handleDelete = async (id: string) => {
+    const fb = getClientFirebase();
+    let deleted = false;
+
+    if (fb) {
+      try {
+        if (!id.startsWith('inv_')) {
+          await deleteDoc(doc(fb.db, 'invoices', id));
+          deleted = true;
+        }
+      } catch (e) {
+        console.error('Firestore delete failed:', e);
+      }
+    }
+
+    if (!deleted) {
+      try {
+        const localKey = `secura_invoices_${activeUserId}`;
+        const saved = localStorage.getItem(localKey);
+        if (saved && saved.trim() !== "") {
+          const list: Invoice[] = JSON.parse(saved);
+          const updatedList = list.filter(inv => inv.id !== id);
+          localStorage.setItem(localKey, JSON.stringify(updatedList));
+        }
+      } catch (err) {
+        console.error('Failed to delete from localStorage:', err);
+      }
+    }
+
+    setPreviewInvoice(null);
+    loadInvoices();
+  };
+
+  const resetForm = () => {
+    setClientName('');
+    setClientEmail('');
+    setClientAddress('');
+    setDueDate('');
+    setCurrency('USD');
+    setTaxRate(5);
+    setDiscountRate(0);
+    setNotes('');
+    setItems([{ description: 'Consulting Services', quantity: 10, rate: 120 }]);
+    setFormError(null);
+  };
+
+  const getCurrencySymbol = (cur: string) => {
+    if (cur === 'EUR') return '€';
+    if (cur === 'GBP') return '£';
+    return '$';
+  };
+
+  const handlePrint = () => {
+    window.print();
+  };
+
+  const handleDownloadPDF = (invoice: any) => {
+    const doc = new jsPDF({
+      orientation: 'portrait',
+      unit: 'mm',
+      format: 'a4'
+    });
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(22);
+    doc.setTextColor(24, 24, 27);
+    doc.setFont('helvetica', 'bold');
+    doc.text('SECURA INVOICE', 20, 25);
+
+    doc.setFontSize(10);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(113, 113, 122);
+    doc.text('support@secura.io', 20, 31);
+
+    doc.setFontSize(10);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(24, 24, 27);
+    doc.text('Invoice No:', 135, 25);
+    doc.setFont('helvetica', 'normal');
+    doc.text(invoice.invoiceNumber, 165, 25);
+
+    doc.setFont('helvetica', 'bold');
+    doc.text('Created Date:', 135, 31);
+    doc.setFont('helvetica', 'normal');
+    doc.text(invoice.createdDate, 165, 31);
+
+    doc.setFont('helvetica', 'bold');
+    doc.text('Due Date:', 135, 37);
+    doc.setFont('helvetica', 'normal');
+    doc.text(invoice.dueDate, 165, 37);
+
+    doc.setDrawColor(228, 228, 231);
+    doc.setLineWidth(0.5);
+    doc.line(20, 45, 190, 45);
+
+    let y = 55;
+    doc.setFontSize(10);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(113, 113, 122);
+    doc.text('SENDER', 20, y);
+    doc.text('BILL TO', 110, y);
+
+    y += 6;
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(24, 24, 27);
+    doc.text('Secura Inc.', 20, y);
+    doc.text(invoice.clientName, 110, y);
+
+    y += 5;
+    doc.text('75 Financial Plaza, Suite 400', 20, y);
+    doc.text(invoice.clientEmail, 110, y);
+
+    y += 5;
+    doc.text('New York, NY 10005, US', 20, y);
+    doc.text(invoice.clientAddress || 'N/A', 110, y);
+
+    y += 10;
+    doc.line(20, y, 190, y);
+
+    y += 10;
+    doc.setFont('helvetica', 'bold');
+    doc.setFillColor(244, 244, 245);
+    doc.rect(20, y - 5, 170, 7, 'F');
+    doc.setTextColor(82, 82, 91);
+    doc.setFontSize(9);
+    doc.text('Description', 22, y);
+    doc.text('Qty', 110, y, { align: 'center' });
+    doc.text('Rate', 140, y, { align: 'right' });
+    doc.text('Amount', 185, y, { align: 'right' });
+
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(24, 24, 27);
+    invoice.items.forEach((item: any) => {
+      y += 8;
+      const descText = doc.splitTextToSize(item.description, 80);
+      doc.text(descText, 22, y);
+      
+      doc.text(String(item.quantity), 110, y, { align: 'center' });
+      doc.text(`${getCurrencySymbol(invoice.currency)}${item.rate.toFixed(2)}`, 140, y, { align: 'right' });
+      doc.text(`${getCurrencySymbol(invoice.currency)}${item.amount.toFixed(2)}`, 185, y, { align: 'right' });
+      
+      if (descText.length > 1) {
+        y += (descText.length - 1) * 4;
+      }
+      
+      doc.setDrawColor(244, 244, 245);
+      doc.line(20, y + 3, 190, y + 3);
+    });
+
+    y += 15;
+    doc.setFontSize(10);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(82, 82, 91);
+    
+    doc.text('Subtotal:', 140, y, { align: 'right' });
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(24, 24, 27);
+    doc.text(`${getCurrencySymbol(invoice.currency)}${invoice.subtotal.toFixed(2)}`, 185, y, { align: 'right' });
+
+    y += 6;
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(82, 82, 91);
+    doc.text(`Tax (${invoice.taxRate}%):`, 140, y, { align: 'right' });
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(24, 24, 27);
+    doc.text(`+ ${getCurrencySymbol(invoice.currency)}${invoice.taxAmount.toFixed(2)}`, 185, y, { align: 'right' });
+
+    y += 6;
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(82, 82, 91);
+    doc.text(`Discount (${invoice.discountRate}%):`, 140, y, { align: 'right' });
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(24, 24, 27);
+    doc.text(`- ${getCurrencySymbol(invoice.currency)}${invoice.discountAmount.toFixed(2)}`, 185, y, { align: 'right' });
+
+    y += 8;
+    doc.setDrawColor(24, 24, 27);
+    doc.line(120, y - 4, 190, y - 4);
+    
+    doc.setFontSize(12);
+    doc.setFont('helvetica', 'bold');
+    doc.text('Total Balance:', 140, y, { align: 'right' });
+    doc.text(`${getCurrencySymbol(invoice.currency)}${invoice.total.toFixed(2)}`, 185, y, { align: 'right' });
+
+    if (invoice.notes) {
+      y += 20;
+      doc.setFontSize(9);
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(113, 113, 122);
+      doc.text('NOTES:', 20, y);
+      y += 5;
+      doc.setFont('helvetica', 'normal');
+      doc.setTextColor(39, 39, 42);
+      const notesText = doc.splitTextToSize(invoice.notes, 170);
+      doc.text(notesText, 20, y);
+    }
+
+    doc.setFontSize(8);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(161, 161, 170);
+    doc.text('SecuraInvoices © 2026 • Generated via Secura Secure E-Billing System', 105, 280, { align: 'center' });
+
+    doc.save(`invoice-${invoice.invoiceNumber}.pdf`);
+  };
+
+  const totalInvoiced = invoices.reduce((sum, inv) => sum + inv.total, 0);
+  const totalPaid = invoices.filter(i => i.status === 'paid').reduce((sum, inv) => sum + inv.total, 0);
+  const totalOutstanding = invoices.filter(i => i.status !== 'paid').reduce((sum, inv) => sum + inv.total, 0);
+
+  const filteredInvoices = invoices.filter(inv => {
+    const matchesSearch = inv.clientName.toLowerCase().includes(searchQuery.toLowerCase()) || 
+                          inv.invoiceNumber.toLowerCase().includes(searchQuery.toLowerCase());
+    const matchesStatus = activeStatus === 'All' || inv.status === activeStatus.toLowerCase();
+    return matchesSearch && matchesStatus;
+  });
+
+  return (
+    <div className="space-y-8 animate-fade-in">
+      
+      {/* Top action header */}
+      <div className="flex items-center justify-between border-b border-zinc-100 dark:border-zinc-80  
+  // Invoice items state
+  const [items, setItems] = useState<Omit<InvoiceItem, 'id' | 'amount'>[]>([
+    { description: 'Consulting Services', quantity: 10, rate: 120 }
+  ]);
+
+  // Preview Print view state
+  const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
+  const [openFaq, setOpenFaq] = useState<number | null>(null);
+
+  const faqData = [
+    {
+      q: "Is it legal to create your own invoice?",
+      a: "Yes, it is entirely legal to create and issue your own invoices for products or services. Solopreneurs, freelancers, and businesses use custom invoice generators or template creators to format professional billing sheets."
+    },
+    {
+      q: "Can I just create an invoice?",
+      a: "Absolutely! You can use our simple invoice generator to create custom, professional invoices online. Simply fill out your client's details, itemize your services, and export a clean PDF."
+    },
+    {
+      q: "What's the difference between an invoice and a bill?",
+      a: "An invoice is sent by a business or freelancer to request payment from a client. A bill is the document received by the client that displays the total outstanding balance due to be paid."
+    },
+    {
+      q: "What are common invoice mistakes?",
+      a: "Common mistakes include missing payment terms, incorrect client address, lacking an itemized breakdown of rates and quantities, and not providing clear wire or payment details."
+    },
+    {
+      q: "What is the best format for an invoice?",
+      a: "A PDF format is universally recognized as the best format for sending invoices because it secures the document's design, layout, and values from unexpected alterations."
+    },
+    {
+      q: "What apps can I use to create an invoice?",
+      a: "You can use Secura's free invoice maker app or freelancer invoice generator software. Other applications include Google Docs, Microsoft Word, or complex bookkeeping tools like QuickBooks."
+    },
+    {
+      q: "How to generate a self-invoice?",
+      a: "A self-invoice is generated by the buyer rather than the supplier. This happens when the buyer assumes the billing responsibility and formats the document with both company tax details."
+    },
+    {
+      q: "Is Google invoice free?",
+      a: "While Google offers basic free document templates inside Google Docs or Sheets, they lack automated calculations. Secura is a dedicated, 100% free online invoice generator."
+    },
+    {
+      q: "Which invoice apps are free?",
+      a: "Secura is the best invoice app free of subscription fees. It includes a high-powered freelancer invoice generator and PDF exporter with zero premium upgrades."
+    },
+    {
+      q: "How do I make an invoice on Google?",
+      a: "You can search for basic templates inside Google Workspace. However, using a specialized tool like Secura makes it simple to key in tax, discounts, and itemized calculations instantly."
+    },
+    {
+      q: "How to invoice without fees?",
+      a: "By using Secura's free invoice generator software, you can generate and print unlimited billing sheets without paying subscription fees or transaction processing costs."
+    },
+    {
+      q: "Can I create an invoice on my phone?",
+      a: "Yes, Secura is built with a responsive layout, meaning you can create, preview, and download custom client invoices directly from any mobile or tablet device."
+    },
+    {
+      q: "Can I send invoices through Google?",
+      a: "Yes, you can generate a high-quality PDF on Secura, download it to your device, and email it directly as an attachment through your Gmail account."
+    },
+    {
+      q: "How do I make an invoice on my laptop?",
+      a: "Open Secura in your laptop browser, click 'Create Invoice', enter your billable line items and client email, and tap 'Generate' to download your tax-ready sheet."
+    },
+    {
+      q: "How do I generate my own invoice?",
+      a: "Use our simple invoice generator. Fill in your sender profile details, insert the receiver's name and address, define your rates, and download the document as PDF."
+    },
+    {
+      q: "How to create an invoice simple?",
+      a: "Using Secura's online simple invoice maker: enter the billing amount, client details, notes, and hit save. Our server auto-computes taxes and formats the document cleanly."
+    }
+  ];
+
+  const jsonLdData = {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": faqData.map(item => ({
+      "@type": "Question",
+      "name": item.q,
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": `<p>${item.a}</p>`
+      }
+    }))
+  };
+
+  const activeUserId = user?.id || 'anonymous';
+
+  const loadInvoices = async () => {
+    setLoading(true);
+    const fb = getClientFirebase();
+    if (fb) {
+      try {
+        const q = query(
+          collection(fb.db, 'invoices'),
+          where('userId', '==', activeUserId)
+        );
+        const querySnapshot = await getDocs(q);
+        const fbInvoices: Invoice[] = [];
+        querySnapshot.forEach((doc) => {
+          fbInvoices.push({ id: doc.id, ...doc.data() } as Invoice);
+        });
+        setInvoices(fbInvoices);
+        setLoading(false);
+        return;
+      } catch (e) {
+        console.error('Firestore load failed, falling back to localStorage:', e);
+      }
+    }
+    
     // LocalStorage Fallback
     try {
       const localKey = `secura_invoices_${activeUserId}`;
